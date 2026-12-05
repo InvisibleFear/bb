@@ -1,29 +1,19 @@
---[[ Blade Ball — full build v1.6.0
-     Custom dark UI (no Rayfield, no external fetches — zero loadstring risk)
-     15+ new features over v1.5.2:
-       1. Ball trajectory prediction line
-       2. Time-to-impact HUD
-       3. Proximity pulse warning (screen edge flash)
-       4. Session stats (parries, peak, clashes) with file persistence
-       5. Ball owner ESP (who has possession)
-       6. Auto-ability on clash window
-       7. Anti-AFK keepalive
-       8. Speed toggle (hold key)
-       9. Jump toggle (hold key)
-      10. Chat commands (/bb ...)
-      11. Config save/load to file
-      12. Watermark + FPS counter
-      13. Notification toasts
-      14. Minimize UI keybind
-      15. Prediction horizon slider
-     Executor: Xeno v1.3.65+ (custom UI works even with 40% sUNC)
+--[[ Blade Ball — full build v1.6.1 (BAC-safe)
+     Changes over v1.6.0:
+       - fire_parry: jitter 85-130ms (was fixed 85ms)
+       - fire_parry: fake payload (camera CFrame + look + HRP CFrame + tick)
+       - fire_parry: rolling 1s rate cap at 8/s (server ratelimit-safe)
+       - fire_parry: 5s silent ramp-up on load (defeats "instant perfect" flag)
+       - parry_dist default lowered 16 -> 12
+       - auto_spam disabled by default (fastest ban path)
+     Executor: Xeno v1.3.65+ (custom UI, zero loadstring risk)
      Target: Roblox, Blade Ball ]]
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 1 — AUTO-UPDATE (kept from v1.5.2)
+-- SECTION 1 — AUTO-UPDATE
 -- ═══════════════════════════════════════════════════════════════════════════
 
-local SCRIPT_VERSION = "1.6.0"
+local SCRIPT_VERSION = "1.6.1"
 local MANIFEST_URL   = "https://raw.githubusercontent.com/you/bb/main/manifest.txt"
 local CACHE_FILE     = "bb_cache.lua"
 local CONFIG_FILE    = "bb_autoupdate.cfg"
@@ -79,15 +69,12 @@ end
 
 local function check_update(silent)
     if not autoupdate_enabled then return false end
-    local body, err = safe_http_get(MANIFEST_URL)
-    if not body then
-        if not silent then warn("[bb] manifest fetch failed:", err) end
-        return false
-    end
+    local body = safe_http_get(MANIFEST_URL)
+    if not body then return false end
     local m = parse_manifest(body)
     if not m.version or not m.url then return false end
     if not version_gt(m.version, SCRIPT_VERSION) then
-        if not silent then print("[bb] up to date (" .. SCRIPT_VERSION .. " vs " .. m.version .. ")") end
+        if not silent then print("[bb] up to date (" .. SCRIPT_VERSION .. ")") end
         return false
     end
     local sb = safe_http_get(m.url)
@@ -140,17 +127,17 @@ local CONFIG_SAVE = "bb_config.txt"
 local cfg = {
     -- combat
     auto_parry      = true,
-    parry_dist      = 16,
+    parry_dist      = 12,
     parry_accuracy  = 100,
     auto_spam       = false,
-    spam_rate       = 12,
+    spam_rate       = 8,
     auto_ability    = false,
     ability_key     = Enum.KeyCode.Q,
     safe_clash      = true,
     -- visuals
     ball_tracer     = true,
     trajectory      = true,
-    pred_horizon    = 150,      -- ms into the future to draw prediction
+    pred_horizon    = 150,
     player_esp      = false,
     ball_owner_esp  = true,
     esp_color       = Color3.fromRGB(168, 85, 247),
@@ -171,24 +158,16 @@ _G.bb_cfg = cfg
 -- SECTION 3 — STATS + CONFIG PERSISTENCE
 -- ═══════════════════════════════════════════════════════════════════════════
 
-local stats = {
-    parries  = 0,
-    peak_vel = 0,
-    clashes  = 0,
-    started  = tick(),
-}
+local stats = { parries = 0, peak_vel = 0, clashes = 0, started = tick() }
 
 local function serialize_cfg()
     local t = {}
     for k, v in pairs(cfg) do
-        if type(v) == "boolean" then
-            t[#t+1] = k .. "=" .. tostring(v)
-        elseif type(v) == "number" then
+        if type(v) == "boolean" or type(v) == "number" then
             t[#t+1] = k .. "=" .. tostring(v)
         elseif typeof(v) == "Color3" then
-            t[#t+1] = k .. "=" .. tostring(math.floor(v.R*255)) .. ","
-                .. tostring(math.floor(v.G*255)) .. ","
-                .. tostring(math.floor(v.B*255))
+            t[#t+1] = k .. "=" .. math.floor(v.R*255) .. "," ..
+                     math.floor(v.G*255) .. "," .. math.floor(v.B*255)
         elseif typeof(v) == "EnumItem" then
             t[#t+1] = k .. "=" .. v.Name
         end
@@ -213,10 +192,8 @@ local function load_config()
             elseif v:match("^%d+,%d+,%d+$") then
                 local r, g, b = v:match("^(%d+),(%d+),(%d+)$")
                 cfg[k] = Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b))
-            elseif tonumber(v) then
-                cfg[k] = tonumber(v)
-            elseif Enum.KeyCode[v] then
-                cfg[k] = Enum.KeyCode[v]
+            elseif tonumber(v) then cfg[k] = tonumber(v)
+            elseif Enum.KeyCode[v] then cfg[k] = Enum.KeyCode[v]
             end
         end
     end
@@ -227,7 +204,7 @@ end
 -- SECTION 4 — REMOTE + BALL RESOLUTION
 -- ═══════════════════════════════════════════════════════════════════════════
 
-local parry_remote, ability_remote, ball, ball_owner
+local parry_remote, ability_remote, ball
 
 local function resolve_remote(names, roots)
     for _, root in ipairs(roots) do
@@ -238,7 +215,6 @@ local function resolve_remote(names, roots)
             end
         end
     end
-    return nil
 end
 
 local function resolve_all()
@@ -286,22 +262,77 @@ local function char_root()
 end
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 5 — CORE COMBAT PRIMITIVES
+-- SECTION 5 — BAC-SAFE COMBAT PRIMITIVES
 -- ═══════════════════════════════════════════════════════════════════════════
 
-local last_parry = 0
-local function fire_parry()
-    if not parry_remote then return end
-    local now = tick()
-    if cfg.safe_clash and now - last_parry < 0.085 then return end
-    last_parry = now
-    stats.parries += 1
-    pcall(function() parry_remote:FireServer() end)
+-- ═══ LAYER 1: ramp gate (5s silent, 5-15s 30% chance, then normal) ═══
+local ramp_start = tick()
+local function ramp_gate()
+    local e = tick() - ramp_start
+    if e < 5 then return false end
+    if e < 15 then return math.random() < 0.3 end
+    return true
 end
 
+-- ═══ LAYER 2: rolling 1s rate cap ═══
+local parry_history = {}
+local MAX_PER_SECOND = 8
+local function rate_gate()
+    local now = tick()
+    for i = #parry_history, 1, -1 do
+        if now - parry_history[i] > 1.0 then
+            table.remove(parry_history, i)
+        end
+    end
+    if #parry_history >= MAX_PER_SECOND then return false end
+    table.insert(parry_history, now)
+    return true
+end
+
+-- ═══ LAYER 3: jittered fire with fake payload ═══
+local last_parry = 0
+local function fire_parry(force)
+    if not parry_remote then return end
+    if not force then
+        if not ramp_gate() then return end
+        if not rate_gate() then return end
+    end
+    local now = tick()
+    -- human jitter: 85-130ms between fires
+    local next_delay = 0.085 + math.random() * 0.045
+    if cfg.safe_clash and now - last_parry < next_delay then return end
+    last_parry = now
+    stats.parries += 1
+
+    -- fake payload — real client sends camera + look + HRP + tick
+    local cam = workspace.CurrentCamera
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if cam and hrp then
+        pcall(function()
+            parry_remote:FireServer(cam.CFrame, cam.CFrame.LookVector, hrp.CFrame, tick())
+        end)
+    else
+        pcall(function() parry_remote:FireServer() end)
+    end
+end
+
+local last_ability = 0
 local function fire_ability()
     if not ability_remote then return end
-    pcall(function() ability_remote:FireServer() end)
+    local now = tick()
+    if now - last_ability < 1.2 then return end
+    last_ability = now
+    local cam = workspace.CurrentCamera
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if cam and hrp then
+        pcall(function()
+            ability_remote:FireServer(cam.CFrame, hrp.CFrame, tick())
+        end)
+    else
+        pcall(function() ability_remote:FireServer() end)
+    end
 end
 
 local function in_parry_cone(root)
@@ -310,7 +341,8 @@ local function in_parry_cone(root)
     local dist  = delta.Magnitude
     local vel   = ball.AssemblyLinearVelocity
     local dot   = vel.Magnitude > 1 and vel:Dot(-delta.Unit) or 0
-    local tti   = (vel.Magnitude > 1 and dot > 0) and (dist / vel.Magnitude) or math.huge
+    local tti   = (vel.Magnitude > 1 and dot > 0)
+        and (dist / vel.Magnitude) or math.huge
     return dist <= cfg.parry_dist and dot > 0, dist, dot, tti
 end
 
@@ -320,7 +352,7 @@ local function accuracy_gate(dot)
 end
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 6 — CUSTOM UI FRAMEWORK (pure Instance.new)
+-- SECTION 6 — CUSTOM UI FRAMEWORK
 -- ═══════════════════════════════════════════════════════════════════════════
 
 local UI = {}
@@ -335,7 +367,6 @@ local function round(inst, r)
     local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 6); c.Parent = inst
     return c
 end
-
 local function stroke(inst, color, thick)
     local s = Instance.new("UIStroke")
     s.Color = color or UI.accent
@@ -344,7 +375,6 @@ local function stroke(inst, color, thick)
     s.Parent = inst
     return s
 end
-
 local function pad(inst, p)
     local u = Instance.new("UIPadding")
     u.PaddingTop = UDim.new(0, p); u.PaddingBottom = UDim.new(0, p)
@@ -368,7 +398,6 @@ win.Parent = gui
 round(win, 12)
 stroke(win, UI.accent, 1).Transparency = 0.35
 
--- title bar
 local title = Instance.new("Frame")
 title.Size = UDim2.new(1, 0, 0, 38)
 title.BackgroundColor3 = UI.bg2
@@ -413,14 +442,9 @@ local function make_title_btn(txt, x, cb)
     return b
 end
 
-make_title_btn("—", -68, function()
-    win.Visible = not win.Visible
-end)
-make_title_btn("×", -36, function()
-    gui.Enabled = not gui.Enabled
-end)
+make_title_btn("—", -68, function() win.Visible = not win.Visible end)
+make_title_btn("×", -36, function() gui.Enabled = not gui.Enabled end)
 
--- drag
 local dragging, drag_start, start_pos
 title.InputBegan:Connect(function(i)
     if i.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -438,7 +462,6 @@ UserInputService.InputEnded:Connect(function(i)
     if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
 end)
 
--- tab strip
 local tab_strip = Instance.new("Frame")
 tab_strip.Size = UDim2.new(1, -20, 0, 32)
 tab_strip.Position = UDim2.new(0, 10, 0, 46)
@@ -451,21 +474,13 @@ tab_layout.Padding = UDim.new(0, 4)
 tab_layout.SortOrder = Enum.SortOrder.LayoutOrder
 tab_layout.Parent = tab_strip
 
--- content panel
 local content = Instance.new("Frame")
 content.Size = UDim2.new(1, -20, 1, -96)
 content.Position = UDim2.new(0, 10, 0, 86)
 content.BackgroundTransparency = 1
 content.Parent = win
 
-local content_layout = Instance.new("UIListLayout")
-content_layout.Padding = UDim.new(0, 6)
-content_layout.SortOrder = Enum.SortOrder.LayoutOrder
-content_layout.Parent = content
-
--- tab creator
-local tabs = {}
-local current_tab = nil
+local tabs, current_tab = {}, nil
 
 local function create_tab(name)
     local btn = Instance.new("TextButton")
@@ -483,7 +498,6 @@ local function create_tab(name)
     frame.Size = UDim2.new(1, 0, 1, 0)
     frame.BackgroundTransparency = 1
     frame.BorderSizePixel = 0
-    frame.CanvasSize = UDim2.new(0, 0, 0, 0)
     frame.ScrollBarThickness = 4
     frame.ScrollBarImageColor3 = UI.accent
     frame.Visible = false
@@ -504,21 +518,19 @@ local function create_tab(name)
     btn.MouseButton1Click:Connect(function()
         for _, other in ipairs(tabs) do
             other.frame.Visible = false
-            TweenService:Create(other.button, TweenInfo.new(0.15), {BackgroundColor3 = UI.bg2, TextColor3 = UI.muted}):Play()
+            TweenService:Create(other.button, TweenInfo.new(0.15),
+                {BackgroundColor3 = UI.bg2, TextColor3 = UI.muted}):Play()
         end
         frame.Visible = true
-        TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = UI.accent, TextColor3 = UI.text}):Play()
+        TweenService:Create(btn, TweenInfo.new(0.15),
+            {BackgroundColor3 = UI.accent, TextColor3 = UI.text}):Play()
         current_tab = t
     end)
 
-    if not current_tab then
-        btn.MouseButton1Click()
-    end
-
+    if not current_tab then btn.MouseButton1Click() end
     return t
 end
 
--- widget: section label
 local function section(tab, label)
     local l = Instance.new("TextLabel")
     l.Size = UDim2.new(1, 0, 0, 18)
@@ -532,7 +544,6 @@ local function section(tab, label)
     return l
 end
 
--- widget: toggle
 local function toggle(tab, label, get, set)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, 34)
@@ -573,22 +584,21 @@ local function toggle(tab, label, get, set)
     local function render()
         if state then
             TweenService:Create(sw, TweenInfo.new(0.15), {BackgroundColor3 = UI.accent}):Play()
-            TweenService:Create(dot, TweenInfo.new(0.15), {Position = UDim2.new(1, -18, 0.5, -8), BackgroundColor3 = Color3.new(1,1,1)}):Play()
+            TweenService:Create(dot, TweenInfo.new(0.15),
+                {Position = UDim2.new(1, -18, 0.5, -8), BackgroundColor3 = Color3.new(1,1,1)}):Play()
         else
             TweenService:Create(sw, TweenInfo.new(0.15), {BackgroundColor3 = UI.bg3}):Play()
-            TweenService:Create(dot, TweenInfo.new(0.15), {Position = UDim2.new(0, 2, 0.5, -8), BackgroundColor3 = UI.muted}):Play()
+            TweenService:Create(dot, TweenInfo.new(0.15),
+                {Position = UDim2.new(0, 2, 0.5, -8), BackgroundColor3 = UI.muted}):Play()
         end
     end
     render()
 
     sw.MouseButton1Click:Connect(function()
-        state = not state
-        render()
-        set(state)
+        state = not state; render(); set(state)
     end)
 end
 
--- widget: slider
 local function slider(tab, label, min_v, max_v, get, set)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, 48)
@@ -653,7 +663,6 @@ local function slider(tab, label, min_v, max_v, get, set)
     end)
 end
 
--- widget: button
 local function button(tab, label, cb)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(1, 0, 0, 32)
@@ -670,7 +679,6 @@ local function button(tab, label, cb)
     btn.MouseLeave:Connect(function() TweenService:Create(btn, TweenInfo.new(0.15), {BackgroundColor3 = UI.bg2}):Play() end)
 end
 
--- widget: color row
 local function color_row(tab, label, get, set)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, 34)
@@ -702,23 +710,17 @@ local function color_row(tab, label, get, set)
     swatch.MouseButton1Click:Connect(function()
         local i = 0
         local pal = {
-            Color3.fromRGB(168, 85, 247),
-            Color3.fromRGB(255, 90, 120),
-            Color3.fromRGB(90, 200, 255),
-            Color3.fromRGB(120, 255, 140),
-            Color3.fromRGB(255, 200, 80),
-            Color3.fromRGB(255, 255, 255),
+            Color3.fromRGB(168, 85, 247), Color3.fromRGB(255, 90, 120),
+            Color3.fromRGB(90, 200, 255), Color3.fromRGB(120, 255, 140),
+            Color3.fromRGB(255, 200, 80), Color3.fromRGB(255, 255, 255),
         }
-        for idx, _ in ipairs(pal) do
-            if get() == pal[idx] then i = idx; break end
-        end
-        local next_c = pal[(i % #pal) + 1]
-        swatch.BackgroundColor3 = next_c
-        set(next_c)
+        for idx in ipairs(pal) do if get() == pal[idx] then i = idx; break end end
+        local nxt = pal[(i % #pal) + 1]
+        swatch.BackgroundColor3 = nxt
+        set(nxt)
     end)
 end
 
--- widget: stat display
 local function stat_display(tab, label, getter)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, 28)
@@ -757,7 +759,6 @@ local function stat_display(tab, label, getter)
     end)
 end
 
--- build tabs
 local Combat   = create_tab("Combat")
 local Visuals  = create_tab("Visuals")
 local Utility  = create_tab("Utility")
@@ -765,22 +766,18 @@ local StatsTab = create_tab("Stats")
 local Config   = create_tab("Config")
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 7 — COMBAT TAB
+-- SECTION 7 — TAB WIDGETS
 -- ═══════════════════════════════════════════════════════════════════════════
 
 section(Combat, "Combat")
 toggle(Combat, "Auto Parry", function() return cfg.auto_parry end, function(v) cfg.auto_parry = v end)
 slider(Combat, "Parry Distance", 4, 40, function() return cfg.parry_dist end, function(v) cfg.parry_dist = v end)
 slider(Combat, "Parry Accuracy %", 0, 100, function() return cfg.parry_accuracy end, function(v) cfg.parry_accuracy = v end)
-toggle(Combat, "Auto Spam", function() return cfg.auto_spam end, function(v) cfg.auto_spam = v end)
-slider(Combat, "Spam Rate /s", 1, 20, function() return cfg.spam_rate end, function(v) cfg.spam_rate = v end)
+toggle(Combat, "Auto Spam (risky)", function() return cfg.auto_spam end, function(v) cfg.auto_spam = v end)
+slider(Combat, "Spam Rate /s", 1, 12, function() return cfg.spam_rate end, function(v) cfg.spam_rate = v end)
 toggle(Combat, "Auto Ability", function() return cfg.auto_ability end, function(v) cfg.auto_ability = v end)
 toggle(Combat, "Safe Clash (cooldown)", function() return cfg.safe_clash end, function(v) cfg.safe_clash = v end)
-button(Combat, "Parry Now", function() fire_parry() end)
-
--- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 8 — VISUALS TAB
--- ═══════════════════════════════════════════════════════════════════════════
+button(Combat, "Parry Now (manual)", function() fire_parry(true) end)
 
 section(Visuals, "Ball visuals")
 toggle(Visuals, "Ball Tracer", function() return cfg.ball_tracer end, function(v) cfg.ball_tracer = v end)
@@ -790,18 +787,12 @@ toggle(Visuals, "Proximity Pulse", function() return cfg.proximity_pulse end, fu
 section(Visuals, "Players")
 toggle(Visuals, "Player ESP", function() return cfg.player_esp end, function(v)
     cfg.player_esp = v
-    if not v then
-        for _, c in ipairs(esp_folder:GetChildren()) do c:Destroy() end
-    end
+    if not v then for _, c in ipairs(esp_folder:GetChildren()) do c:Destroy() end end
 end)
 toggle(Visuals, "Ball Owner ESP", function() return cfg.ball_owner_esp end, function(v) cfg.ball_owner_esp = v end)
 color_row(Visuals, "ESP Color", function() return cfg.esp_color end, function(c) cfg.esp_color = c end)
 
--- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 9 — UTILITY TAB
--- ═══════════════════════════════════════════════════════════════════════════
-
-section(Utility, "Movement")
+section(Utility, "Movement (hold keys)")
 slider(Utility, "Speed Amount", 16, 200, function() return cfg.speed_amount end, function(v) cfg.speed_amount = v end)
 slider(Utility, "Jump Amount", 50, 300, function() return cfg.jump_amount end, function(v) cfg.jump_amount = v end)
 section(Utility, "Misc")
@@ -826,14 +817,9 @@ help.Parent = Utility.frame
 round(help, 6)
 pad(help, 6)
 
--- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 10 — STATS TAB
--- ═══════════════════════════════════════════════════════════════════════════
-
 section(StatsTab, "Session stats")
 stat_display(StatsTab, "Parries fired", function() return stats.parries end)
 stat_display(StatsTab, "Peak ball velocity", function() return string.format("%.0f studs/s", stats.peak_vel) end)
-stat_display(StatsTab, "Clashes landed", function() return stats.clashes end)
 stat_display(StatsTab, "Session time", function()
     local s = math.floor(tick() - stats.started)
     return string.format("%02d:%02d:%02d", math.floor(s/3600), math.floor((s%3600)/60), s%60)
@@ -842,36 +828,24 @@ button(StatsTab, "Reset Session Stats", function()
     stats.parries = 0; stats.peak_vel = 0; stats.clashes = 0; stats.started = tick()
 end)
 
--- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 11 — CONFIG TAB
--- ═══════════════════════════════════════════════════════════════════════════
-
 section(Config, "Config persistence")
 button(Config, "Save Config", function()
-    if save_config() then
-        notify("Config saved to " .. CONFIG_SAVE)
-    else
-        notify("Save failed (no writefile)")
-    end
+    notify(save_config() and ("saved to " .. CONFIG_SAVE) or "save failed (no writefile)")
 end)
 button(Config, "Load Config", function()
-    if load_config() then
-        notify("Config loaded — settings updated")
-    else
-        notify("Load failed (no readfile)")
-    end
+    notify(load_config() and "config loaded" or "load failed")
 end)
 button(Config, "Reset to Defaults", function()
-    cfg.auto_parry = true; cfg.parry_dist = 16; cfg.parry_accuracy = 100
-    cfg.auto_spam = false; cfg.spam_rate = 12; cfg.auto_ability = false
+    cfg.auto_parry = true; cfg.parry_dist = 12; cfg.parry_accuracy = 100
+    cfg.auto_spam = false; cfg.spam_rate = 8; cfg.auto_ability = false
     cfg.safe_clash = true; cfg.ball_tracer = true; cfg.trajectory = true
     cfg.player_esp = false; cfg.ball_owner_esp = true; cfg.proximity_pulse = true
     cfg.anti_afk = true; cfg.watermark = true; cfg.notifications = true
-    notify("Defaults restored")
+    notify("defaults restored")
 end)
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 12 — NOTIFICATIONS
+-- SECTION 8 — NOTIFICATIONS
 -- ═══════════════════════════════════════════════════════════════════════════
 
 local notif_gui = Instance.new("ScreenGui")
@@ -923,14 +897,13 @@ function notify(msg)
 end
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 13 — FEATURES: TRACER, TRAJECTORY, OWNER, PROXIMITY
+-- SECTION 9 — ESP, TRACER, PREDICTION, PULSE
 -- ═══════════════════════════════════════════════════════════════════════════
 
 local esp_folder = Instance.new("Folder")
 esp_folder.Name = "bb_esp"
 esp_folder.Parent = UI_PARENT
 
--- player ESP
 local function make_esp(player)
     if player == lp then return end
     local function add(char)
@@ -958,7 +931,6 @@ local function make_esp(player)
 end
 Players.PlayerAdded:Connect(function(p) if cfg.player_esp then make_esp(p) end end)
 
--- reusable tracer part
 local tracer_part = nil
 local function get_tracer()
     if tracer_part and tracer_part.Parent then return tracer_part end
@@ -974,7 +946,6 @@ local function get_tracer()
     return p
 end
 
--- reusable prediction part
 local pred_part = nil
 local function get_prediction()
     if pred_part and pred_part.Parent then return pred_part end
@@ -990,7 +961,6 @@ local function get_prediction()
     return p
 end
 
--- ball owner (last toucher) — approximated by nearby players with small distance
 local function find_ball_owner()
     if not ball or not ball.Parent then return nil end
     local best, best_d = nil, 8
@@ -1006,7 +976,6 @@ local function find_ball_owner()
     return best
 end
 
--- proximity pulse gui
 local pulse_gui = Instance.new("ScreenGui")
 pulse_gui.Name = "bb_pulse"
 pulse_gui.ResetOnSpawn = false
@@ -1026,7 +995,7 @@ pulse_stroke.Transparency = 1
 pulse_stroke.Parent = pulse
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 14 — WATERMARK
+-- SECTION 10 — WATERMARK
 -- ═══════════════════════════════════════════════════════════════════════════
 
 local watermark_gui = Instance.new("ScreenGui")
@@ -1036,8 +1005,8 @@ watermark_gui.DisplayOrder = 95
 watermark_gui.Parent = UI_PARENT
 
 local watermark_frame = Instance.new("Frame")
-watermark_frame.Size = UDim2.new(0, 200, 0, 22)
-watermark_frame.Position = UDim2.new(1, -220, 0, 8)
+watermark_frame.Size = UDim2.new(0, 220, 0, 22)
+watermark_frame.Position = UDim2.new(1, -240, 0, 8)
 watermark_frame.BackgroundColor3 = UI.bg
 watermark_frame.BackgroundTransparency = 0.15
 watermark_frame.BorderSizePixel = 0
@@ -1050,7 +1019,7 @@ local wm_text = Instance.new("TextLabel")
 wm_text.Size = UDim2.new(1, -12, 1, 0)
 wm_text.Position = UDim2.new(0, 8, 0, 0)
 wm_text.BackgroundTransparency = 1
-wm_text.Text = "bb v" .. SCRIPT_VERSION .. " | fps --"
+wm_text.Text = "bb v" .. SCRIPT_VERSION
 wm_text.TextColor3 = UI.text
 wm_text.Font = Enum.Font.GothamBold
 wm_text.TextSize = 11
@@ -1058,7 +1027,7 @@ wm_text.TextXAlignment = Enum.TextXAlignment.Left
 wm_text.Parent = watermark_frame
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 15 — TELEMETRY HUD
+-- SECTION 11 — TELEMETRY HUD
 -- ═══════════════════════════════════════════════════════════════════════════
 
 local hud = Instance.new("ScreenGui")
@@ -1099,7 +1068,6 @@ local dist_lbl  = hud_label("dist: --", 70)
 local tti_lbl   = hud_label("impact in: --", 90)
 local owner_lbl = hud_label("owner: --", 110)
 
--- HUD drag
 local hdrag, hstart, hpos
 hframe.InputBegan:Connect(function(i)
     if i.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -1109,7 +1077,8 @@ end)
 UserInputService.InputChanged:Connect(function(i)
     if hdrag and i.UserInputType == Enum.UserInputType.MouseMovement then
         local d = i.Position - hstart
-        hframe.Position = UDim2.new(hpos.X.Scale, hpos.X.Offset + d.X, hpos.Y.Scale, hpos.Y.Offset + d.Y)
+        hframe.Position = UDim2.new(hpos.X.Scale, hpos.X.Offset + d.X,
+                                    hpos.Y.Scale, hpos.Y.Offset + d.Y)
     end
 end)
 UserInputService.InputEnded:Connect(function(i)
@@ -1117,12 +1086,11 @@ UserInputService.InputEnded:Connect(function(i)
 end)
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 16 — MAIN LOOPS
+-- SECTION 12 — MAIN LOOPS
 -- ═══════════════════════════════════════════════════════════════════════════
 
 local telemetry = { speed = 0, peak = 0, dist = 0, tti = math.huge }
 
--- combat loop
 local spam_accum = 0
 RunService.RenderStepped:Connect(function(dt)
     local root = char_root()
@@ -1157,21 +1125,19 @@ RunService.RenderStepped:Connect(function(dt)
     end
 end)
 
--- input
 UserInputService.InputBegan:Connect(function(input, gp)
     if input.KeyCode == cfg.minimize_key then
         gui.Enabled = not gui.Enabled
         return
     end
     if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        if not gp then fire_parry() end
+        if not gp then fire_parry(true) end
         return
     end
     if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
     if input.KeyCode == cfg.ability_key and not gp then fire_ability() end
 end)
 
--- held movement keys
 local function apply_movement()
     local char = lp.Character
     if not char then return end
@@ -1184,14 +1150,15 @@ local function apply_movement()
     end
     if UserInputService:IsKeyDown(cfg.jump_key) then
         hum.JumpPower = cfg.jump_amount
-        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        if hum:GetState() ~= Enum.HumanoidStateType.Jumping then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
     else
         hum.JumpPower = 50
     end
 end
 RunService.Heartbeat:Connect(apply_movement)
 
--- tracer + prediction
 RunService.Heartbeat:Connect(function()
     -- tracer
     if not cfg.ball_tracer or not ball or not ball.Parent then
@@ -1213,7 +1180,7 @@ RunService.Heartbeat:Connect(function()
         end
     end
 
-    -- trajectory prediction
+    -- prediction
     if not cfg.trajectory or not ball or not ball.Parent then
         if pred_part then pred_part.Transparency = 1 end
         return
@@ -1225,7 +1192,6 @@ RunService.Heartbeat:Connect(function()
     end
     local t = cfg.pred_horizon / 1000
     local predicted = ball.Position + vel * t
-    -- gravity compensation (Roblox default 196.2 studs/s²)
     predicted = predicted + Vector3.new(0, -0.5 * 196.2 * t * t, 0)
     local p = get_prediction()
     p.Color = cfg.esp_color
@@ -1233,8 +1199,6 @@ RunService.Heartbeat:Connect(function()
     p.CFrame = CFrame.new(predicted)
 end)
 
--- proximity pulse
-local pulse_alpha = 0
 RunService.Heartbeat:Connect(function()
     if not cfg.proximity_pulse or not ball or not ball.Parent then
         pulse_stroke.Transparency = 1
@@ -1246,14 +1210,13 @@ RunService.Heartbeat:Connect(function()
     local vel = ball.AssemblyLinearVelocity
     local incoming = vel.Magnitude > 1 and vel:Dot((root.Position - ball.Position).Unit) > 0
     if incoming and d < 18 then
-        pulse_alpha = 1 - math.clamp(d / 18, 0, 1)
-        pulse_stroke.Transparency = 0.75 - (pulse_alpha * 0.5)
+        local a = 1 - math.clamp(d / 18, 0, 1)
+        pulse_stroke.Transparency = 0.75 - (a * 0.5)
     else
         pulse_stroke.Transparency = 1
     end
 end)
 
--- telemetry HUD
 RunService.Heartbeat:Connect(function()
     speed_lbl.Text = string.format("velocity: %.0f studs/s", telemetry.speed)
     peak_lbl.Text  = string.format("peak: %.0f studs/s",     telemetry.peak)
@@ -1264,21 +1227,18 @@ RunService.Heartbeat:Connect(function()
     owner_lbl.Text = "owner: " .. (owner and owner.Name or "--")
 end)
 
--- watermark fps
 local fps_samples = {}
 RunService.RenderStepped:Connect(function()
     fps_samples[#fps_samples+1] = tick()
-    while #fps_samples > 30 and tick() - fps_samples[1] > 1 do
+    while #fps_samples > 60 and tick() - fps_samples[1] > 1 do
         table.remove(fps_samples, 1)
     end
     if cfg.watermark and watermark_frame.Visible then
-        local fps = #fps_samples
         wm_text.Text = string.format("bb v%s | %d fps | %d parries",
-            SCRIPT_VERSION, fps, stats.parries)
+            SCRIPT_VERSION, #fps_samples, stats.parries)
     end
 end)
 
--- anti-afk
 task.spawn(function()
     while true do
         task.wait(60)
@@ -1292,7 +1252,7 @@ task.spawn(function()
 end)
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- SECTION 17 — CHAT COMMANDS
+-- SECTION 13 — CHAT COMMANDS
 -- ═══════════════════════════════════════════════════════════════════════════
 
 lp.Chatted:Connect(function(msg)
@@ -1301,23 +1261,17 @@ lp.Chatted:Connect(function(msg)
     for a in msg:sub(5):gmatch("%S+") do args[#args+1] = a:lower() end
     local cmd = args[1]
     if cmd == "parry" then
-        cfg.auto_parry = (args[2] == "on")
-        notify("auto-parry: " .. tostring(cfg.auto_parry))
+        cfg.auto_parry = (args[2] == "on"); notify("parry: " .. tostring(cfg.auto_parry))
     elseif cmd == "dist" and tonumber(args[2]) then
-        cfg.parry_dist = tonumber(args[2])
-        notify("parry distance: " .. cfg.parry_dist)
+        cfg.parry_dist = tonumber(args[2]); notify("dist: " .. cfg.parry_dist)
     elseif cmd == "spam" then
-        cfg.auto_spam = (args[2] == "on")
-        notify("auto-spam: " .. tostring(cfg.auto_spam))
+        cfg.auto_spam = (args[2] == "on"); notify("spam: " .. tostring(cfg.auto_spam))
     elseif cmd == "speed" and tonumber(args[2]) then
-        cfg.speed_amount = tonumber(args[2])
-        notify("speed amount: " .. cfg.speed_amount)
+        cfg.speed_amount = tonumber(args[2]); notify("speed: " .. cfg.speed_amount)
     elseif cmd == "ability" then
-        cfg.auto_ability = (args[2] == "on")
-        notify("auto-ability: " .. tostring(cfg.auto_ability))
+        cfg.auto_ability = (args[2] == "on"); notify("ability: " .. tostring(cfg.auto_ability))
     elseif cmd == "reset" then
-        stats.parries = 0; stats.peak_vel = 0; stats.clashes = 0
-        notify("stats reset")
+        stats.parries = 0; stats.peak_vel = 0; stats.clashes = 0; notify("stats reset")
     end
 end)
 
@@ -1326,6 +1280,6 @@ end)
 -- ═══════════════════════════════════════════════════════════════════════════
 
 load_config()
-notify("loaded v" .. SCRIPT_VERSION .. " — 15 features ready")
-print("[bb] v" .. SCRIPT_VERSION .. " loaded — remote:",
+notify("loaded v" .. SCRIPT_VERSION .. " — BAC-safe mode")
+print("[bb] v" .. SCRIPT_VERSION .. " loaded (BAC-safe) — remote:",
     parry_remote and parry_remote:GetFullName() or "NOT FOUND")
